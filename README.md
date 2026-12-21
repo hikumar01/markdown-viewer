@@ -183,6 +183,13 @@ versions, artifact name and commit. Never mark a step you did not run as passed.
    OS and WebView versions tested, each result, and known gaps that ship with
    links to their [backlog](docs/backlog.md) entries.
 
+**Unreleased notes:** Folder browsing no longer fills standalone file recents.
+Recent folders now contain their own recent-file submenus; selecting a file
+does not switch the Explorer folder. Confirmed-missing files are removed from
+recents on use; inaccessible locations are retained. Clear Recent Items clears
+all folder histories too. Packaged-menu acceptance remains tracked in the
+[backlog](docs/backlog.md#release-validation-and-reliability).
+
 ## Security
 
 Local-first is a product property, not an absolute security guarantee. Rust
@@ -225,11 +232,11 @@ The pre-paint theme script intentionally reads its stable key directly.
 |---|---|
 | `theme` | `system` / `light` / `dark` preference |
 | `toc` | Saved TOC `open` / `closed` preference |
-| `recent` | Up to ten recent-file paths, newest first; File → Open Recent shows all of them, including the open document |
+| `recent` | Up to ten standalone recent-file paths, newest first; browsing, reload and restoration do not promote entries |
 | `lastFilePath` | Last document to attempt restoring |
 | `lastOpenFilePath` | Last successful document location used to initialize pickers |
-| `recentFolders` | Up to five deduplicated recent roots, shown the same way |
-| `explorerSession` | Per-folder explorer state (expanded paths, selected file, focused tab stop, scroll) for the recent folders; restored when a folder is reopened |
+| `recentFolders` | Up to five deduplicated recent roots, newest explicitly opened first |
+| `explorerSession` | Per-folder explorer state (expanded paths, selected file, focused tab stop, scroll) and recent-file history for retained recent folders |
 | `documentPositions` | Reading position of the last 100 documents: scroll ratio, plus the heading at the top of the preview or the editor's first visible line and cursor |
 
 Navigation history is not persisted. Unsaved edits go to the recovery journal

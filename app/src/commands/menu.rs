@@ -1,13 +1,14 @@
 //! The frontend's shell report and the Open Recent submenu; menu rules live in
 //! `menu_bar.rs`.
 
+use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tauri::menu::{MenuItem, MenuItemKind, PredefinedMenuItem};
 
 use crate::menu_bar::{self, ShellReport, ShellState};
 
 /// Bounds IPC input only; the frontend decides how many recents to keep.
 const MAX_MENU_PATHS: usize = 100;
+const MAX_MENU_PATH_BYTES: usize = 32_768;
 
 /// Not `async`, so it runs on the main thread like the menu.
 #[tauri::command]
@@ -21,6 +22,20 @@ pub enum RecentAction {
     Clear,
     OpenFile(String),
     OpenFolder(String),
+    OpenFolderFile(RecentFolderFile),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecentFolder {
+    pub path: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RecentFolderFile {
+    pub folder: String,
+    pub path: String,
 }
 
 /// Paths behind Open Recent, in menu order. Ids embed a per-rebuild generation
@@ -30,6 +45,7 @@ pub enum RecentAction {
 struct RecentMenu {
     files: Vec<String>,
     folders: Vec<String>,
+    folder_files: Vec<RecentFolderFile>,
     generation: u64,
 }
 
@@ -46,6 +62,11 @@ impl RecentMenu {
         match (kind, index) {
             ("rfc", None) => Some(RecentAction::Clear),
             ("rf", Some(index)) => self.files.get(index).cloned().map(RecentAction::OpenFile),
+            ("rff", Some(index)) => self
+                .folder_files
+                .get(index)
+                .cloned()
+                .map(RecentAction::OpenFolderFile),
             ("rd", Some(index)) => self
                 .folders
                 .get(index)
@@ -81,7 +102,7 @@ impl RecentPaths {
 }
 
 /// Menu label for a recent path: the name, then its parent with `~` for home.
-fn recent_label(path: &str, home: Option<&str>) -> String {
+pub(crate) fn recent_label(path: &str, home: Option<&str>) -> String {
     let path_ref = Path::new(path);
     let name = path_ref
         .file_name()
@@ -96,6 +117,45 @@ fn recent_label(path: &str, home: Option<&str>) -> String {
     }
 }
 
+fn validate_paths(files: &[String], folders: &[RecentFolder]) -> Result<(), String> {
+    let count = files.len().saturating_add(folders.len()).saturating_add(
+        folders
+            .iter()
+            .map(|folder| folder.files.len())
+            .sum::<usize>(),
+    );
+    if count > MAX_MENU_PATHS {
+        return Err(format!("Open Recent takes at most {MAX_MENU_PATHS} paths"));
+    }
+    let valid_path = |path: &str| {
+        path.len() <= MAX_MENU_PATH_BYTES && !path.contains('\0') && Path::new(path).is_absolute()
+    };
+    if files.iter().any(|path| !valid_path(path))
+        || folders.iter().any(|folder| {
+            !valid_path(&folder.path)
+                || folder.files.iter().any(|path| {
+                    !valid_path(path) || folder_relative_path(&folder.path, path).is_none()
+                })
+        })
+    {
+        return Err("Invalid Open Recent paths".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn folder_relative_path<'a>(root: &str, path: &'a str) -> Option<&'a str> {
+    use std::path::Component;
+    let relative = Path::new(path).strip_prefix(root).ok()?;
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    relative.to_str()
+}
+
 /// Paths are not checked on disk; a missing one is reported when clicked.
 ///
 /// Must be `async`: menu calls dispatch to the main thread, where a sync
@@ -105,11 +165,9 @@ pub async fn sync_recent_menu(
     app: tauri::AppHandle,
     state: tauri::State<'_, RecentPaths>,
     files: Vec<String>,
-    folders: Vec<String>,
+    folders: Vec<RecentFolder>,
 ) -> Result<(), String> {
-    if files.len().saturating_add(folders.len()) > MAX_MENU_PATHS {
-        return Err(format!("Open Recent takes at most {MAX_MENU_PATHS} paths"));
-    }
+    validate_paths(&files, &folders)?;
     let _rebuilding = state.rebuild.lock().unwrap_or_else(|p| p.into_inner());
 
     // Invalidate old ids first, so a click mid-rebuild maps to nothing.
@@ -118,104 +176,27 @@ pub async fn sync_recent_menu(
         menu.generation += 1;
         menu.files.clear();
         menu.folders.clear();
+        menu.folder_files.clear();
         menu.generation
     };
 
-    // menu.get() doesn't reliably find nested submenus, so walk the top level.
-    let Some(menu) = app.menu() else {
-        return Ok(());
-    };
-    let Ok(top_items) = menu.items() else {
-        return Ok(());
-    };
-    let mut found_sub = None;
-    'search: for top in &top_items {
-        let MenuItemKind::Submenu(top_sub) = top else {
-            continue;
-        };
-        let Ok(children) = top_sub.items() else {
-            continue;
-        };
-        for child in children {
-            if let MenuItemKind::Submenu(sub) = child
-                && sub.id().as_ref() == "recent-files-sub"
-            {
-                found_sub = Some(sub);
-                break 'search;
-            }
-        }
-    }
-    let Some(sub) = found_sub else { return Ok(()) };
-
-    // A fixed count, so a misbehaving remove_at() can never loop forever.
-    let item_count = sub.items().map(|v| v.len()).unwrap_or(0);
-    for _ in 0..item_count {
-        let _ = sub.remove_at(0);
-    }
-
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .and_then(|h| h.into_string().ok());
-    let both = !files.is_empty() && !folders.is_empty();
-    let sections = [("Files", "rf", &files), ("Folders", "rd", &folders)];
-    for (title, prefix, paths) in sections {
-        if paths.is_empty() {
-            continue;
-        }
-        if both {
-            let heading = MenuItem::with_id(
-                &app,
-                format!("rfh-{generation}-{prefix}"),
-                title,
-                false,
-                None::<&str>,
-            )
-            .map_err(|e| e.to_string())?;
-            sub.append(&heading).map_err(|e| e.to_string())?;
-        }
-        for (idx, path) in paths.iter().enumerate() {
-            let item = MenuItem::with_id(
-                &app,
-                format!("{prefix}-{generation}-{idx}"),
-                recent_label(path, home.as_deref()),
-                true,
-                None::<&str>,
-            )
-            .map_err(|e| e.to_string())?;
-            sub.append(&item).map_err(|e| e.to_string())?;
-        }
-        sub.append(&PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    }
-    let has_items = !files.is_empty() || !folders.is_empty();
-    if !has_items {
-        let empty = MenuItem::with_id(
-            &app,
-            format!("rfe-{generation}"),
-            "No Recent Items",
-            false,
-            None::<&str>,
-        )
-        .map_err(|e| e.to_string())?;
-        sub.append(&empty).map_err(|e| e.to_string())?;
-        sub.append(&PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-    }
-    let clear = MenuItem::with_id(
-        &app,
-        format!("rfc-{generation}"),
-        "Clear Recent Items",
-        has_items,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    sub.append(&clear).map_err(|e| e.to_string())?;
+    menu_bar::rebuild_recents(&app, &files, &folders, generation)
+        .map_err(|_| "Could not update Open Recent".to_string())?;
 
     {
         let mut menu = state.menu();
         if menu.generation == generation {
             menu.files = files;
-            menu.folders = folders;
+            menu.folder_files = folders
+                .iter()
+                .flat_map(|folder| {
+                    folder.files.iter().map(|path| RecentFolderFile {
+                        folder: folder.path.clone(),
+                        path: path.clone(),
+                    })
+                })
+                .collect();
+            menu.folders = folders.into_iter().map(|folder| folder.path).collect();
         }
     }
     // Refresh the app menu's Clear Recent Items; apply() needs the main thread.
@@ -288,6 +269,10 @@ mod tests {
         RecentMenu {
             files: vec!["/docs/a.md".into(), "/docs/b.txt".into()],
             folders: vec!["/projects".into()],
+            folder_files: vec![RecentFolderFile {
+                folder: "/projects".into(),
+                path: "/projects/notes.md".into(),
+            }],
             generation: 3,
         }
     }
@@ -304,6 +289,13 @@ mod tests {
             Some(RecentAction::OpenFolder("/projects".into()))
         );
         assert_eq!(menu.action("rfc-3"), Some(RecentAction::Clear));
+        assert_eq!(
+            menu.action("rff-3-0"),
+            Some(RecentAction::OpenFolderFile(RecentFolderFile {
+                folder: "/projects".into(),
+                path: "/projects/notes.md".into()
+            }))
+        );
     }
 
     #[test]
@@ -313,6 +305,9 @@ mod tests {
             "rf-2-0",
             "rfc-2",
             "rd-4-0", // another generation
+            "rff-2-0",
+            "rff-3-1",
+            "rff-3-0-0",
             "rf-3-2",
             "rd-3-1", // past the end
             "rfe-3",
@@ -328,5 +323,30 @@ mod tests {
         ] {
             assert_eq!(menu.action(id), None, "{id}");
         }
+    }
+
+    #[test]
+    fn recent_paths_are_bounded_and_folder_children_cannot_escape() {
+        let root = std::env::temp_dir();
+        let folder = root.join("docs").to_string_lossy().into_owned();
+        let file = root.join("docs/guide.md").to_string_lossy().into_owned();
+        let mut folders = vec![RecentFolder {
+            path: folder.clone(),
+            files: vec![file.clone()],
+        }];
+        assert!(validate_paths(std::slice::from_ref(&file), &folders).is_ok());
+        assert_eq!(folder_relative_path(&folder, &file), Some("guide.md"));
+        for invalid in [
+            root.join("docs-other/a.md"),
+            root.join("docs/../outside.md"),
+            root.join("docs"),
+        ] {
+            folders[0].files = vec![invalid.to_string_lossy().into_owned()];
+            assert!(validate_paths(&[], &folders).is_err());
+        }
+        folders[0].files = vec![file; MAX_MENU_PATHS];
+        assert!(validate_paths(&[], &folders).is_err());
+        assert!(validate_paths(&["relative.md".into()], &[]).is_err());
+        assert!(validate_paths(&[format!("/{}", "x".repeat(MAX_MENU_PATH_BYTES))], &[]).is_err());
     }
 }

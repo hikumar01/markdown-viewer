@@ -93,6 +93,8 @@ export function getRecentFolders(): string[] {
 
 export function addRecentFolder(path: string): void {
   addPath(KEYS.recentFolders, path, MAX_RECENT_FOLDERS)
+  const retained = getRecentFolders()
+  writeSessions(readSessions().filter(session => retained.includes(session.root)))
 }
 
 // Also forgets the folder's explorer state.
@@ -136,6 +138,17 @@ export interface ExplorerSession {
   selected: string | null
   focused: string | null
   scrollTop: number
+  recentFiles: string[]
+}
+
+// Presentation/history only: Rust still validates the canonical path and grant.
+export function folderRelativePath(root: string, path: string): string | null {
+  const base = root.replace(/\\/g, '/').replace(/\/$/, '')
+  const normalized = path.replace(/\\/g, '/')
+  if (!normalized.startsWith(`${base}/`)) return null
+  const relative = normalized.slice(base.length + 1)
+  return relative && relative.split('/').every(part => part && part !== '.' && part !== '..')
+    ? relative : null
 }
 
 function readSession(value: unknown): ExplorerSession | null {
@@ -146,9 +159,14 @@ function readSession(value: unknown): ExplorerSession | null {
     || !('focused' in value) || (value.focused !== null && typeof value.focused !== 'string')
     || !('scrollTop' in value) || typeof value.scrollTop !== 'number'
     || !Number.isFinite(value.scrollTop) || value.scrollTop < 0) return null
+  const root = value.root
   return {
     root: value.root, expanded: [...new Set<string>(value.expanded)],
     selected: value.selected, focused: value.focused, scrollTop: value.scrollTop,
+    recentFiles: 'recentFiles' in value && Array.isArray(value.recentFiles)
+      ? [...new Set(value.recentFiles.filter((path): path is string =>
+        typeof path === 'string' && folderRelativePath(root, path) !== null))].slice(0, MAX_RECENT_FILES)
+      : [],
   }
 }
 
@@ -173,8 +191,27 @@ export function getExplorerSession(root: string): ExplorerSession | null {
   return readSessions().find(session => session.root === root) ?? null
 }
 
-export function setExplorerSession(value: ExplorerSession): void {
-  writeSessions([value, ...readSessions().filter(session => session.root !== value.root)])
+export function setExplorerSession(value: Omit<ExplorerSession, 'recentFiles'>): void {
+  const sessions = readSessions()
+  // Explorer snapshots must never overwrite newer history or resurrect cleared entries.
+  const recentFiles = sessions.find(session => session.root === value.root)?.recentFiles ?? []
+  writeSessions([{ ...value, recentFiles }, ...sessions.filter(session => session.root !== value.root)])
+}
+
+export function addRecentFolderFile(root: string, path: string): void {
+  if (!getRecentFolders().includes(root) || folderRelativePath(root, path) === null) return
+  const sessions = readSessions()
+  const session = sessions.find(session => session.root === root)
+    ?? { root, expanded: [root], selected: null, focused: null, scrollTop: 0, recentFiles: [] }
+  session.recentFiles = [path, ...session.recentFiles.filter(file => file !== path)].slice(0, MAX_RECENT_FILES)
+  writeSessions([session, ...sessions.filter(other => other.root !== root)])
+}
+
+export function removeRecentFileEverywhere(path: string): void {
+  removeRecentFile(path)
+  writeSessions(readSessions().map(session => ({
+    ...session, recentFiles: session.recentFiles.filter(file => file !== path),
+  })))
 }
 
 export function clearExplorerSessions(): void {

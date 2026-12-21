@@ -5,7 +5,7 @@ use crate::disk::{MAX_BYTES, blocking, replace_file};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hasher};
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tauri::Manager;
 
@@ -14,7 +14,7 @@ const TOO_LARGE_TO_OPEN: &str = "File is too large to open (50 MB limit)";
 /// The UI matches this text to offer an overwrite.
 const CHANGED_ON_DISK: &str = "The file was changed by another program";
 
-/// The UI matches this text to offer removing the Open Recent entry.
+/// The UI matches this text to remove confirmed-missing recent entries.
 const FILE_NOT_FOUND: &str = "File not found";
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
@@ -64,14 +64,31 @@ pub fn path_kind(path: &Path) -> Option<DocumentKind> {
 }
 
 pub fn canonical_document(path: &str) -> Result<PathBuf, String> {
-    let canonical = std::fs::canonicalize(path).map_err(|_| FILE_NOT_FOUND.to_string())?;
-    if !canonical.is_file() {
+    let path = Path::new(path);
+    let canonical = std::fs::canonicalize(path).map_err(|err| document_read_error(path, &err))?;
+    if !std::fs::metadata(&canonical)
+        .map_err(|err| document_read_error(&canonical, &err))?
+        .is_file()
+    {
         return Err("Not a regular file".into());
     }
     if path_kind(&canonical).is_none() {
         return Err("Only Markdown, .txt, and extensionless text files can be opened".into());
     }
     Ok(canonical)
+}
+
+fn document_read_error(path: &Path, err: &io::Error) -> String {
+    // An unavailable parent (including a disconnected volume) is not proof of deletion.
+    if err.kind() == io::ErrorKind::NotFound
+        && path
+            .parent()
+            .is_some_and(|parent| std::fs::read_dir(parent).is_ok())
+    {
+        FILE_NOT_FOUND.into()
+    } else {
+        "Cannot read file (it may be inaccessible or its location unavailable)".into()
+    }
 }
 
 fn validate_text(bytes: Vec<u8>) -> Result<String, String> {
@@ -89,7 +106,7 @@ fn validate_text(bytes: Vec<u8>) -> Result<String, String> {
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|_| "Failed to read file".to_string())?;
+    let file = File::open(path).map_err(|err| document_read_error(path, &err))?;
     if file
         .metadata()
         .map_err(|_| "Failed to read file".to_string())?
@@ -297,6 +314,35 @@ mod tests {
         assert_eq!(path_kind(Path::new("notes.txt")), Some(DocumentKind::Text));
         assert_eq!(path_kind(Path::new("README")), Some(DocumentKind::Text));
         assert_eq!(path_kind(Path::new("image.png")), None);
+    }
+
+    #[test]
+    fn only_a_missing_leaf_in_an_available_directory_is_reported_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone.md");
+        assert_eq!(
+            canonical_document(missing.to_str().unwrap()).unwrap_err(),
+            FILE_NOT_FOUND
+        );
+        assert_ne!(
+            canonical_document(dir.path().join("unavailable/gone.md").to_str().unwrap())
+                .unwrap_err(),
+            FILE_NOT_FOUND
+        );
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::Other,
+        ] {
+            assert_ne!(
+                document_read_error(&missing, &io::Error::from(kind)),
+                FILE_NOT_FOUND
+            );
+        }
+        fs::write(&missing, "text").unwrap();
+        let canonical = canonical_document(missing.to_str().unwrap()).unwrap();
+        fs::remove_file(&missing).unwrap();
+        assert_eq!(read_canonical(canonical).unwrap_err(), FILE_NOT_FOUND);
     }
 
     #[test]

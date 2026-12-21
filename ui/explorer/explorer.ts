@@ -3,7 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import { message as dialogMessage, confirm as dialogConfirm } from '@tauri-apps/plugin-dialog'
 import { debounce } from '../debounce'
 import { isAccessDeclined } from '../document'
-import { syncRecentMenu } from '../features/recent'
+import { recentRevision, syncRecentMenu } from '../features/recent'
 import { syncShell } from '../shellReport'
 import {
   getLastOpenDir, getRecentFolders, addRecentFolder, removeRecentFolder,
@@ -129,6 +129,7 @@ export class FolderExplorer {
     if (this.opening) return false
     this.opening = true
     const generation = this.generation
+    const revision = recentRevision()
     try {
       path ??= await invoke<string | null>('open_folder_dialog', {
         startDir: this.folder?.path ?? getLastOpenDir(),
@@ -157,7 +158,7 @@ export class FolderExplorer {
       app.classList.add('has-folder')
       app.classList.remove('explorer-hidden')
       app.classList.toggle('explorer-mobile-open', window.matchMedia(NARROW_LAYOUT).matches)
-      addRecentFolder(folder.path)
+      if (revision === recentRevision()) addRecentFolder(folder.path)
       syncRecentMenu()
       syncShell()
       await this.load(folder.path)
@@ -203,6 +204,10 @@ export class FolderExplorer {
     this.virtual.setRows([])
     document.getElementById('app')!.classList.remove('has-folder', 'explorer-hidden', 'explorer-mobile-open')
     syncShell()
+  }
+
+  get currentFolder(): Readonly<Folder> | null {
+    return this.folder
   }
 
   toggle(): void {

@@ -37,6 +37,23 @@ beforeEach(() => {
 })
 
 describe('folder explorer', () => {
+  it('does not restore recents when a folder open started before clearing completes', async () => {
+    let finish: ((folder: { id: number; path: string; watchError: null }) => void) | undefined
+    __setInvokeImpl(cmd => {
+      if (cmd === 'open_folder') return new Promise(resolve => { finish = resolve })
+      if (cmd === 'list_directory') return listing([])
+    })
+    const explorer = new FolderExplorer(async () => {})
+    const opening = explorer.open('/root')
+    await vi.waitFor(() => expect(finish).toBeDefined())
+    clearRecentItems()
+    finish?.({ id: 1, path: '/root', watchError: null })
+    expect(await opening).toBe(true)
+    explorer.setActive('/root/a.md')
+    expect(getRecentFolders()).toEqual([])
+    expect(getExplorerSession('/root')).toBeNull()
+  })
+
   it('loads children lazily, preserves hierarchy, and opens supported files only', async () => {
     const open = vi.fn(async () => {})
     const explorer = new FolderExplorer(open)
@@ -74,7 +91,7 @@ describe('folder explorer', () => {
     const explorer = new FolderExplorer(async () => {})
     initShellSync(() => ({
       document: null, dirty: false, editMode: false, canBack: false, canForward: false, tocVisible: false,
-      theme: 'system', hasFolder: explorer.hasFolder, explorerShown: explorer.isShown,
+      theme: 'system', hasFolder: explorer.hasFolder, folderPath: explorer.currentFolder?.path ?? null, explorerShown: explorer.isShown,
     }))
     // What Rust last heard; View → Folder Explorer is enabled and checked from it.
     const menu = () => {
@@ -113,7 +130,7 @@ describe('folder explorer', () => {
     const explorer = new FolderExplorer(async () => {})
     await explorer.open()
     const menus = () => __invokeCalls.filter(c => c.cmd === 'sync_recent_menu').map(c => c.args!.folders)
-    expect(menus()).toEqual([['/root', '/older']])
+    expect(menus()).toEqual([[{ path: '/root', files: [] }, { path: '/older', files: [] }]])
     await explorer.close()
     expect(getRecentFolders()).toEqual(['/root', '/older'])
   })
@@ -129,7 +146,7 @@ describe('folder explorer', () => {
     await new FolderExplorer(async () => {}).open('/gone')
     expect(__getConfirmCalls()[0]?.msg).toContain('Remove it from Open Recent?')
     expect(getRecentFolders()).toEqual(['/kept'])
-    expect(__invokeCalls.filter(c => c.cmd === 'sync_recent_menu').pop()?.args?.folders).toEqual(['/kept'])
+    expect(__invokeCalls.filter(c => c.cmd === 'sync_recent_menu').pop()?.args?.folders).toEqual([{ path: '/kept', files: [] }])
   })
 
   it('shows failed listings with Retry instead of an empty folder', async () => {

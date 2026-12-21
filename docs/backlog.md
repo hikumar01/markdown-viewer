@@ -31,6 +31,7 @@ IDE. Preserve offline rendering and the independent document/explorer model.
 
 | Work | Acceptance / decision needed |
 |---|---|
+| Folder-recents native acceptance | Packaged macOS and Windows checks: nested folder-file menus, relative labels, active-folder Open Folder disabled, cross-folder file opens without switching Explorer, access prompts, and clearing all histories. Automated tests do not drive native menus |
 | Handle-based filesystem hardening | Evaluate race-resistant root-bound reads/writes against concurrently replaced path components; canonicalization is not an atomic authorization mechanism |
 | Renderer isolation | Consider worker/time/resource limits for adversarial documents; the 50 MiB read cap does not bound render cost |
 | Access-grant management | Maintenance → Forget Granted Locations… clears all grants except the open document and folder, but there is no UI to review or revoke individual paths. Clear Recent Items does not revoke grants; Open Recent clicks on ungranted entries prompt rather than open silently |

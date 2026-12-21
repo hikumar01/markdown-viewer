@@ -17,6 +17,7 @@ import {
   setLastOpenDir,
   getRecentFolders, addRecentFolder, removeRecentFolder,
   getExplorerSession, setExplorerSession, clearExplorerSessions,
+  addRecentFolderFile, removeRecentFileEverywhere, folderRelativePath,
   getDocumentPosition, setDocumentPosition, clearDocumentPositions,
   resetPreferences, clearAppData,
 } from '../settings'
@@ -128,7 +129,7 @@ describe('explorer persistence', () => {
     for (let index = 0; index < 7; index++) setExplorerSession(session(`/f${index}`))
     setExplorerSession({ ...session('/f3'), scrollTop: 8 })
     expect(getExplorerSession('/f3')?.scrollTop).toBe(8)
-    expect(getExplorerSession('/f6')).toEqual(session('/f6'))
+    expect(getExplorerSession('/f6')).toEqual({ ...session('/f6'), recentFiles: [] })
     expect(getExplorerSession('/f1')).toBeNull()
     expect(JSON.parse(localStorage.getItem(KEYS.explorer)!).map((s: { root: string }) => s.root))
       .toEqual(['/f3', '/f6', '/f5', '/f4', '/f2'])
@@ -142,12 +143,12 @@ describe('explorer persistence', () => {
     setExplorerSession(session('/b'))
     removeRecentFolder('/a')
     expect(getExplorerSession('/a')).toBeNull()
-    expect(getExplorerSession('/b')).toEqual(session('/b'))
+    expect(getExplorerSession('/b')).toEqual({ ...session('/b'), recentFiles: [] })
   })
 
   it('reads the single session stored by earlier releases and skips malformed entries', () => {
     localStorage.setItem(KEYS.explorer, JSON.stringify(session('/root')))
-    expect(getExplorerSession('/root')).toEqual(session('/root'))
+    expect(getExplorerSession('/root')).toEqual({ ...session('/root'), recentFiles: [] })
     localStorage.setItem(KEYS.explorer, JSON.stringify([
       { ...session('/bad1'), expanded: ['/bad1', 1] },
       { ...session('/bad2'), scrollTop: -1 },
@@ -156,9 +157,56 @@ describe('explorer persistence', () => {
     ]))
     expect(getExplorerSession('/bad1')).toBeNull()
     expect(getExplorerSession('/bad2')).toBeNull()
-    expect(getExplorerSession('/ok')).toEqual(session('/ok'))
+    expect(getExplorerSession('/ok')).toEqual({ ...session('/ok'), recentFiles: [] })
     localStorage.setItem(KEYS.explorer, '{not json')
     expect(getExplorerSession('/ok')).toBeNull()
+  })
+
+  it('keeps bounded, deduplicated folder history without explorer snapshots overwriting it', () => {
+    addRecentFolder('/docs')
+    setExplorerSession(session('/docs'))
+    const snapshot = getExplorerSession('/docs')!
+    for (let index = 0; index < 12; index++) addRecentFolderFile('/docs', `/docs/${index}.md`)
+    addRecentFolderFile('/docs', '/docs/3.md')
+    addRecentFolderFile('/docs', '/docs-other/outside.md')
+    addRecentFolderFile('/docs', '/docs/../outside.md')
+    addRecentFolderFile('/forgotten', '/forgotten/a.md')
+    setExplorerSession({ ...snapshot, scrollTop: 64 })
+    expect(getExplorerSession('/docs')?.recentFiles).toEqual([
+      '/docs/3.md', ...Array.from({ length: 10 }, (_, index) => `/docs/${11 - index}.md`).filter(path => path !== '/docs/3.md'),
+    ])
+    expect(getExplorerSession('/docs')?.scrollTop).toBe(64)
+    expect(getExplorerSession('/forgotten')).toBeNull()
+    clearExplorerSessions()
+    setExplorerSession(snapshot)
+    expect(getExplorerSession('/docs')?.recentFiles).toEqual([])
+  })
+
+  it('filters malformed folder history without losing older explorer state', () => {
+    localStorage.setItem(KEYS.explorer, JSON.stringify({
+      ...session('/docs'), recentFiles: ['/docs/a.md', 1, '', '/docs/a.md', '/docs2/b.md', '/docs/../b.md'],
+    }))
+    expect(getExplorerSession('/docs')).toEqual({ ...session('/docs'), recentFiles: ['/docs/a.md'] })
+    expect(folderRelativePath('/docs', '/docs/sub/setup.md')).toBe('sub/setup.md')
+    expect(folderRelativePath('C:\\docs', 'C:\\docs\\sub\\setup.md')).toBe('sub/setup.md')
+    expect(folderRelativePath('/', '/setup.md')).toBe('setup.md')
+  })
+
+  it('forgets evicted folder history and removes missing files from every retained history', () => {
+    addRecentFolder('/docs')
+    addRecentFolderFile('/docs', '/docs/sub/a.md')
+    addRecentFolder('/docs/sub')
+    addRecentFolderFile('/docs/sub', '/docs/sub/a.md')
+    addRecentFile('/docs/sub/a.md')
+    removeRecentFileEverywhere('/docs/sub/a.md')
+    expect(getRecentFiles()).toEqual([])
+    expect(getExplorerSession('/docs')?.recentFiles).toEqual([])
+    expect(getExplorerSession('/docs/sub')?.recentFiles).toEqual([])
+    addRecentFolderFile('/docs', '/docs/keep.md')
+    for (let index = 0; index < 4; index++) addRecentFolder(`/other${index}`)
+    expect(getExplorerSession('/docs')).toBeNull()
+    addRecentFolder('/docs')
+    expect(getExplorerSession('/docs')).toBeNull()
   })
 })
 
