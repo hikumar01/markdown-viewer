@@ -4,7 +4,7 @@ import type { ReportedFacts, ShellReport } from '../shellReport'
 
 const FACTS: ReportedFacts = {
   document: null, dirty: false, editMode: false, canBack: false, canForward: false,
-  hasFolder: false, explorerShown: false, tocVisible: true, theme: 'system',
+  hasFolder: false, folderPath: null, explorerShown: false, tocVisible: true, theme: 'system',
 }
 
 async function load() {

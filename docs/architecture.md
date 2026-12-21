@@ -147,6 +147,10 @@ flowchart TD
   It is not a content index.
 - A folder watcher refreshes loaded directories, and expansion state is
   remembered for each recent folder.
+- Standalone opens have global file recents; browsing has bounded per-folder
+  history, shown beneath each recent folder in the native menu. Choosing one
+  opens only the document, without switching the explorer. Reloads, navigation
+  history and restoration do not promote recents.
 
 ## Rendering pipeline
 
@@ -218,6 +222,9 @@ flowchart LR
 - Grants persist as a capped list in the app data folder so recents keep
   working; Maintenance can forget them. They are checked by path, so
   concurrent rename races remain a [known gap](backlog.md#security-regression-tests).
+- Recent-menu payloads are bounded and folder entries must be syntactically
+  beneath their root. This is presentation validation, not authorization:
+  selecting a recent file still uses the normal document access checks.
 
 ### Content and navigation
 
@@ -312,6 +319,10 @@ flowchart TD
 | App data folder | Access grants, unsaved-edits journal, window bounds |
 
 Settings tolerate malformed or older formats and fall back to defaults.
+Folder histories share explorer persistence, disappear when their recent root
+is evicted, and are cleared together across all folders. Pending opens and menu
+updates cannot restore cleared history. Missing-file cleanup is on use and
+requires a missing leaf in an available parent; other read failures retain history.
 
 ## Testing strategy
 
@@ -320,8 +331,8 @@ commit, runs three suites:
 
 | Suite | Covers |
 |---|---|
-| Rust unit tests | Reading and classifying documents, atomic saves and conflicts, recovery journal, folder listing, search and symlinks, access grants, image protocol, URL and deep-link checks, navigation guard, menu rules, file-event classification |
-| UI tests (Vitest) | Document lifecycle and unsaved-changes prompts, explorer, settings, rendering and sanitizers, links, history, TOC, Find, theme, printing, Open Recent, reading positions, menu-state reporting |
+| Rust unit tests | Reading and classifying documents and missing-file errors, atomic saves and conflicts, recovery journal, folder listing, search and symlinks, access grants, image protocol, URL and deep-link checks, navigation guard, menu rules and bounded recent-menu actions, file-event classification |
+| UI tests (Vitest) | Document lifecycle and unsaved-changes prompts, explorer, settings, rendering and sanitizers, links, history, TOC, Find, theme, printing, standalone/folder recents and cross-folder opens, clearing and async races, reading positions, menu-state reporting |
 | Python tests | Setup script: platform checks, pinned versions, locked installs, failures, enabling the pre-commit hook; the hook's step order |
 
 The suites stub the WebView, native dialogs, menus and OS file events, and the

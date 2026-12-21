@@ -144,7 +144,7 @@ describe('mixed document lifecycle', () => {
     await vi.waitFor(() => expect(document.getElementById('app')!.classList.contains('text-document')).toBe(true))
     // Open Recent lists the document as soon as it is open.
     expect(core.__invokeCalls.filter(call => call.cmd === 'sync_recent_menu').pop()?.args?.files)
-      .toEqual(['/root/notes.txt', '/outside/initial.txt'])
+      .toEqual(['/root/notes.txt'])
     expect(document.getElementById('content')!.textContent).toBe('<b>literal text</b>')
     expect(document.getElementById('content')!.querySelector('b')).toBeNull()
     expect(content.scrollTop).toBe(0)
@@ -770,6 +770,180 @@ describe('View → Folder Explorer', () => {
 })
 
 describe('File → Open Recent and Maintenance', () => {
+  it('keeps explorer browsing out of global recents and records explicit opens in both lists', async () => {
+    const { core, events, settings } = await launch((cmd, args) => {
+      if (cmd === 'list_directory') return {
+        entries: [
+          { path: '/docs/browse.txt', name: 'browse.txt', kind: 'text', reason: null },
+          { path: '/docs/alias.txt', name: 'alias.txt', kind: 'text', reason: null, targetPath: '/docs/browse.txt' },
+        ], nextOffset: null, watchError: null,
+      }
+      if (cmd === 'read_document' && args?.path === '/docs/alias.txt') return {
+        path: '/docs/browse.txt', text: 'alias', kind: 'text',
+      }
+      if (cmd === 'open_file_dialog') return '/docs/dialog.txt'
+      if (cmd === 'save_file_dialog') return '/docs/saved.md'
+      if (cmd === 'write_document_as') return { path: '/docs/saved.md', version: 'saved' }
+      if (cmd === 'classify_drop') return { path: '/docs/drop.txt', kind: 'file' }
+      return readDocuments(cmd, args)
+    })
+    events.__emit('open-recent-folder', '/docs')
+    await vi.waitFor(() => expect(document.querySelector('[data-path="/docs/browse.txt"]')).not.toBeNull())
+    document.querySelector<HTMLButtonElement>('[data-path="/docs/browse.txt"]')!.click()
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/docs/browse.txt'))
+    expect(settings.getRecentFiles()).toEqual([])
+    expect(settings.getExplorerSession('/docs')?.recentFiles).toEqual(['/docs/browse.txt'])
+    document.querySelector<HTMLButtonElement>('[data-path="/docs/alias.txt"]')!.click()
+    await vi.waitFor(() => expect(document.getElementById('content')!.textContent).toBe('alias'))
+    expect(settings.getExplorerSession('/docs')?.recentFiles).toEqual(['/docs/browse.txt'])
+
+    events.__emit('menu-open-file', null)
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/docs/dialog.txt'))
+    events.__emit('tauri://drag-drop', { paths: ['/docs/drop.txt'], position: { x: 0, y: 0 } })
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/docs/drop.txt'))
+    events.__emit('open-file', '/outside.txt')
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/outside.txt'))
+    expect(settings.getRecentFiles()).toEqual(['/outside.txt', '/docs/drop.txt', '/docs/dialog.txt'])
+    expect(settings.getExplorerSession('/docs')?.recentFiles).toEqual(['/docs/drop.txt', '/docs/dialog.txt', '/docs/browse.txt'])
+
+    const global = settings.getRecentFiles()
+    const folder = settings.getExplorerSession('/docs')?.recentFiles
+    events.__emit('nav-back', null)
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/docs/drop.txt'))
+    const reads = core.__invokeCalls.filter(call => call.cmd === 'read_document').length
+    events.__emit('file-changed', '/docs/drop.txt')
+    await vi.waitFor(() => expect(core.__invokeCalls.filter(call => call.cmd === 'read_document')).toHaveLength(reads + 1))
+    expect(settings.getRecentFiles()).toEqual(global)
+    expect(settings.getExplorerSession('/docs')?.recentFiles).toEqual(folder)
+
+    const link = document.createElement('a')
+    link.setAttribute('href', 'linked.md')
+    document.getElementById('content')!.append(link)
+    link.click()
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/docs/linked.md'))
+    expect(settings.getRecentFiles()).toEqual(global)
+    expect(settings.getExplorerSession('/docs')?.recentFiles).toEqual(['/docs/linked.md', ...(folder ?? [])])
+    events.__emit('menu-save-as', null)
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/docs/saved.md'))
+    expect(settings.getRecentFiles()).toEqual(['/docs/saved.md', ...global])
+    expect(settings.getExplorerSession('/docs')?.recentFiles).toEqual(['/docs/saved.md', '/docs/linked.md', ...(folder ?? [])])
+  })
+
+  it('opens another folder’s recent file without switching folders or promoting global entries', async () => {
+    const { core, events, settings } = await launch(readDocuments, {
+      prepare: settings => {
+        settings.addRecentFolder('/b')
+        settings.addRecentFolderFile('/b', '/b/chosen.txt')
+        settings.addRecentFolderFile('/b', '/b/other.txt')
+        settings.addRecentFile('/b/chosen.txt')
+        settings.addRecentFile('/standalone.txt')
+      },
+    })
+    events.__emit('open-recent-folder', '/a')
+    await vi.waitFor(() => expect(shellReport(core.__invokeCalls)?.folderPath).toBe('/a'))
+    const folders = settings.getRecentFolders()
+    events.__emit('open-recent-folder-file', { folder: '/b', path: '/b/chosen.txt' })
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/b/chosen.txt'))
+    expect(core.__invokeCalls.filter(call => call.cmd === 'open_folder')).toHaveLength(1)
+    expect(shellReport(core.__invokeCalls)?.folderPath).toBe('/a')
+    expect(settings.getRecentFiles()).toEqual(['/standalone.txt', '/b/chosen.txt'])
+    expect(settings.getRecentFolders()).toEqual(folders)
+    expect(settings.getExplorerSession('/a')?.recentFiles).toEqual([])
+    expect(settings.getExplorerSession('/b')?.recentFiles).toEqual(['/b/chosen.txt', '/b/other.txt'])
+    expect(document.querySelector('[aria-selected="true"]')).toBeNull()
+    expect(core.__invokeCalls).toContainEqual({
+      cmd: 'read_document', args: { path: '/b/chosen.txt', folderId: null },
+    })
+  })
+
+  it('preserves dirty edits and recency on cancelled or inaccessible folder-history opens, and removes confirmed-missing files everywhere', async () => {
+    const { core, events, dialog, settings } = await launch(readDocuments, {
+      prepare: settings => {
+        settings.addRecentFolder('/b')
+        settings.addRecentFolderFile('/b', '/b/missing.txt')
+        settings.addRecentFolderFile('/b', '/b/keep.txt')
+        settings.addRecentFolder('/')
+        settings.addRecentFolderFile('/', '/b/missing.txt')
+        settings.addRecentFile('/b/missing.txt')
+      },
+    })
+    events.__emit('open-file', '/current.txt')
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/current.txt'))
+    events.__emit('toggle-edit', null)
+    await vi.waitFor(() => expect(document.querySelector('.cm-editor')).not.toBeNull())
+    const view = EditorView.findFromDOM(document.querySelector<HTMLElement>('.cm-editor')!)!
+    view.contentDOM.blur()
+    view.dispatch({ changes: { from: 0, insert: 'unsaved ' } })
+    dialog.__setMessageResult('Cancel')
+    events.__emit('open-recent-folder-file', { folder: '/b', path: '/b/missing.txt' })
+    await vi.waitFor(() => expect(savePrompts(dialog)).toHaveLength(1))
+    expect(core.__invokeCalls.filter(call => call.cmd === 'read_document')).toHaveLength(1)
+
+    let failure = 'Cannot read file (it may be inaccessible or its location unavailable)'
+    core.__setInvokeImpl((cmd, args) => cmd === 'read_document' ? Promise.reject(failure) : readDocuments(cmd, args))
+    dialog.__setMessageResult("Don't Save")
+    events.__emit('open-recent-folder-file', { folder: '/b', path: '/b/missing.txt' })
+    await vi.waitFor(() => expect(dialog.__getMessageCalls().some(call => call.msg.includes(failure))).toBe(true))
+    expect(settings.getExplorerSession('/b')?.recentFiles).toEqual(['/b/keep.txt', '/b/missing.txt'])
+    failure = 'File not found'
+    events.__emit('open-recent-folder-file', { folder: '/b', path: '/b/missing.txt' })
+    await vi.waitFor(() => expect(settings.getRecentFiles()).not.toContain('/b/missing.txt'))
+    expect(settings.getExplorerSession('/b')?.recentFiles).toEqual(['/b/keep.txt'])
+    expect(settings.getExplorerSession('/')?.recentFiles).toEqual([])
+    expect(settings.getLastFile()).toBe('/current.txt')
+    expect(view.state.doc.toString()).toBe('unsaved line one\nline two')
+    expect(shellReport(core.__invokeCalls)?.dirty).toBe(true)
+  })
+
+  it('does not repopulate cleared history when an in-flight document open finishes', async () => {
+    let finish: ((result: unknown) => void) | undefined
+    const { core, events, settings } = await launch((cmd, args) => cmd === 'read_document'
+      ? new Promise(resolve => { finish = resolve }) : readDocuments(cmd, args))
+    events.__emit('open-recent-folder', '/docs')
+    await vi.waitFor(() => expect(settings.getRecentFolders()).toEqual(['/docs']))
+    events.__emit('open-file', '/docs/late.txt')
+    await vi.waitFor(() => expect(finish).toBeDefined())
+    events.__emit('clear-recent', null)
+    finish?.({ path: '/docs/late.txt', kind: 'text', text: 'late' })
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/docs/late.txt'))
+    document.getElementById('folder-tree')!.dispatchEvent(new Event('scroll'))
+    window.dispatchEvent(new Event('pagehide'))
+    expect(settings.getRecentFiles()).toEqual([])
+    expect(settings.getRecentFolders()).toEqual([])
+    expect(settings.getExplorerSession('/docs')).toBeNull()
+    await vi.waitFor(() => expect(core.__invokeCalls.filter(call => call.cmd === 'sync_recent_menu').pop()?.args)
+      .toEqual({ files: [], folders: [] }))
+  })
+
+  it('does not record superseded loads, including when a folder switch closes their document', async () => {
+    const pending: { finish?: (result: unknown) => void } = {}
+    const { core, events, settings } = await launch((cmd, args) => {
+      if (cmd === 'read_document' && args?.path === '/a/late.txt') return new Promise(resolve => { pending.finish = resolve })
+      return readDocuments(cmd, args)
+    })
+    events.__emit('open-recent-folder', '/a')
+    await vi.waitFor(() => expect(shellReport(core.__invokeCalls)?.folderPath).toBe('/a'))
+    events.__emit('open-file', '/a/late.txt')
+    await vi.waitFor(() => expect(pending.finish).toBeDefined())
+    events.__emit('open-file', '/a/newer.txt')
+    await vi.waitFor(() => expect(settings.getLastFile()).toBe('/a/newer.txt'))
+    pending.finish?.({ path: '/a/late.txt', kind: 'text', text: 'late' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(settings.getRecentFiles()).toEqual(['/a/newer.txt'])
+    expect(settings.getExplorerSession('/a')?.recentFiles).toEqual(['/a/newer.txt'])
+    const firstFinish = pending.finish
+    events.__emit('open-file', '/a/late.txt')
+    await vi.waitFor(() => expect(pending.finish).not.toBe(firstFinish))
+    events.__emit('open-recent-folder', '/b')
+    await vi.waitFor(() => expect(shellReport(core.__invokeCalls)?.folderPath).toBe('/b'))
+    pending.finish?.({ path: '/a/late.txt', kind: 'text', text: 'late' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(settings.getLastFile()).toBeNull()
+    expect(settings.getRecentFiles()).toEqual(['/a/newer.txt'])
+    expect(settings.getExplorerSession('/a')?.recentFiles).toEqual(['/a/newer.txt'])
+    expect(settings.getExplorerSession('/b')?.recentFiles).toEqual([])
+  })
+
   it('opens recent folders through the access check and keeps a document inside them open', async () => {
     const { core, events, settings } = await launch(readDocuments)
     events.__emit('open-file', '/docs/guide.md')

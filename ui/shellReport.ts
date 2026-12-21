@@ -12,6 +12,7 @@ export interface ShellReport {
   canBack: boolean
   canForward: boolean
   hasFolder: boolean
+  folderPath: string | null
   explorerShown: boolean
   // The saved preference, not whether the panel is on screen.
   tocVisible: boolean

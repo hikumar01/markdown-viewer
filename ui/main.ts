@@ -9,12 +9,13 @@ import { attachLinkHandlers, setBasePath } from './features/links'
 import { initDragDrop } from './features/drag'
 import { initToc, clearToc, toggleToc, isTocVisible, refreshTocVisibility } from './features/toc'
 import { initSearch, clearSearch, openSearch, updateSearchContent } from './features/search'
-import { clearRecentItems, syncRecentMenu } from './features/recent'
+import { clearRecentItems, syncRecentMenu, recentRevision, recordRecentOpen } from './features/recent'
+import type { RecentSource } from './features/recent'
 import { printPreview } from './features/print'
 import { initShellSync, syncShell } from './shellReport'
 import type { ReportedFacts } from './shellReport'
 import {
-  getRecentFiles, addRecentFile, removeRecentFile,
+  removeRecentFileEverywhere,
   getLastFile, setLastFile, clearLastFile, getLastOpenDir, setLastOpenDir,
   getDocumentPosition, setDocumentPosition, resetPreferences, clearAppData, getThemePreference,
 } from './settings'
@@ -76,7 +77,7 @@ function findInDocument(): void {
 // For Back/Forward and auto-reload, which must not push history.
 async function loadWithoutHistory(path: string): Promise<void> {
   app.navigatingHistory = true
-  try { await loadFile(path) }
+  try { await loadFile(path, 'passive') }
   finally { app.navigatingHistory = false }
 }
 
@@ -115,6 +116,7 @@ function shellFacts(): ReportedFacts {
     canBack:       app.history.canBack,
     canForward:    app.history.canForward,
     hasFolder:     explorer?.hasFolder ?? false,
+    folderPath:    explorer?.currentFolder?.path ?? null,
     explorerShown: explorer?.isShown ?? false,
     tocVisible:    isTocVisible(),
     theme:         getThemePreference(),
@@ -133,15 +135,12 @@ function syncRecovery(text?: string): void {
 
 async function handleOpenError(path: string, err: unknown): Promise<void> {
   if (isAccessDeclined(err)) return
-  if (isFileNotFound(err) && getRecentFiles().includes(path)) {
-    const remove = await dialogConfirm(
-      `${path}\n\nThis file no longer exists. Remove it from Open Recent?`,
-      { title: 'File Not Found', kind: 'warning', okLabel: 'Remove', cancelLabel: 'Keep' },
-    )
-    if (remove) {
-      removeRecentFile(path)
-      syncRecentMenu()
-    }
+  if (isFileNotFound(err)) {
+    removeRecentFileEverywhere(path)
+    syncRecentMenu()
+    await dialogMessage(`${path}\n\nThis file no longer exists. Any recent entries for it have been removed.`, {
+      title: 'File Not Found', kind: 'warning',
+    })
   } else {
     await dialogMessage(`Could not open file:\n${path}\n\n${err}`, {
       title: 'Open Failed',
@@ -150,8 +149,9 @@ async function handleOpenError(path: string, err: unknown): Promise<void> {
   }
 }
 
-async function loadFile(path: string, folderId?: number): Promise<boolean> {
+async function loadFile(path: string, source: RecentSource, folderId?: number, revision = recentRevision()): Promise<boolean> {
   const generation = ++loadGeneration
+  const folder = explorer?.currentFolder
   cancelPreview()
   scheduleLivePreview.cancel()
   try {
@@ -199,7 +199,7 @@ async function loadFile(path: string, folderId?: number): Promise<boolean> {
     explorer?.setActive(path)
     invoke('watch_file', { path }).catch(console.error)
 
-    addRecentFile(path)
+    recordRecentOpen(path, source, folder && folder === explorer?.currentFolder ? folder.path : null, revision)
     if (!app.navigatingHistory) app.history.push(path)
 
     updateTitle()
@@ -216,9 +216,10 @@ async function loadFile(path: string, folderId?: number): Promise<boolean> {
 }
 
 // User-initiated opens; reload and history moves have their own unsaved-edits guards.
-async function openFileInteractive(path: string, folderId?: number): Promise<void> {
+async function openFileInteractive(path: string, source: RecentSource = 'standalone', folderId?: number): Promise<void> {
+  const revision = recentRevision()
   if (!(await confirmSaveIfDirty('opening another document'))) return
-  await loadFile(path, folderId)
+  await loadFile(path, source, folderId, revision)
 }
 
 async function reloadCurrentFile(): Promise<void> {
@@ -359,7 +360,12 @@ async function saveFile(): Promise<void> {
 }
 
 // Save As: makes the written file the open document, mirroring loadFile's commit.
-function adoptSavedFile({ path, version }: SavedDocument, text: string): void {
+function adoptSavedFile(
+  { path, version }: SavedDocument,
+  text: string,
+  revision: number,
+  folder: FolderExplorer['currentFolder'] | undefined,
+): void {
   const normalPath = path.replace(/\\/g, '/')
   const basePath = normalPath.substring(0, normalPath.lastIndexOf('/') + 1)
 
@@ -381,7 +387,7 @@ function adoptSavedFile({ path, version }: SavedDocument, text: string): void {
   // Replaces any previous watch.
   invoke('watch_file', { path }).catch(console.error)
 
-  addRecentFile(path)
+  recordRecentOpen(path, 'standalone', folder && folder === explorer?.currentFolder ? folder.path : null, revision)
   // A new document location: record it like an open.
   app.history.push(path)
 
@@ -397,6 +403,8 @@ async function saveAsFile(): Promise<boolean> {
   if (!app.filePath && !app.sourceText && !editor.isMounted()) return false
   const text = app.editMode ? editor.getText() : app.sourceText
   const generation = loadGeneration
+  const revision = recentRevision()
+  const folder = explorer?.currentFolder
   const kind = app.documentKind
 
   const startDir = app.filePath ?? getLastOpenDir() ?? null
@@ -412,7 +420,7 @@ async function saveAsFile(): Promise<boolean> {
   try {
     const saved = await invoke<SavedDocument>('write_document_as', { path: dest, content: text, kind })
     if (generation !== loadGeneration) return true
-    adoptSavedFile(saved, text)
+    adoptSavedFile(saved, text, revision, folder)
     return true
   } catch (err) {
     app.suppressReloadUntil = 0
@@ -455,7 +463,7 @@ async function offerUnsavedEdits(saved: Recovery): Promise<boolean> {
     await recovery.discard()
     return false
   }
-  if (!(await loadFile(saved.path))) return false
+  if (!(await loadFile(saved.path, 'passive'))) return false
   enterEditMode()
   // The edits' base version, so later external changes still prompt on save.
   app.fileVersion = saved.version
@@ -692,6 +700,7 @@ async function resetAppDataInteractive(): Promise<void> {
   showWelcome()
   await invoke('forget_access_grants', { keepDocument: false })
   clearAppData()
+  clearRecentItems()
   applyDefaultPreferences()
   syncRecentMenu()
 }
@@ -730,7 +739,7 @@ window.addEventListener('DOMContentLoaded', async () => {
 
   initToc()
   initSearch(findInDocument)
-  explorer = new FolderExplorer((path, id) => openFileInteractive(path, id), closeFolderInteractive)
+  explorer = new FolderExplorer((path, id) => openFileInteractive(path, 'browse', id), closeFolderInteractive)
   await explorer.init()
   await listen('open-folder', () => { openFolderInteractive().catch(console.error) })
   await listen<string>('open-recent-folder', ({ payload }) => { openFolderInteractive(payload).catch(console.error) })
@@ -743,7 +752,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('pagehide', () => rememberPosition())
 
   // Delegated once on #content, so it survives re-renders.
-  attachLinkHandlers(els.content, (path) => openFileInteractive(path))
+  attachLinkHandlers(els.content, (path) => openFileInteractive(path, 'browse'))
 
   await initDragDrop(
     () => app.filePath !== null,
@@ -822,6 +831,10 @@ window.addEventListener('DOMContentLoaded', async () => {
     openFileInteractive(path).catch(console.error)
   })
 
+  await listen<{ folder: string; path: string }>('open-recent-folder-file', ({ payload }) => {
+    openFileInteractive(payload.path, { folder: payload.folder }).catch(console.error)
+  })
+
   await listen('clear-recent', () => {
     clearRecentItems()
     syncRecentMenu()
@@ -839,10 +852,11 @@ window.addEventListener('DOMContentLoaded', async () => {
 
   // The dialog opens here so it can start in the current or last-used folder.
   await listen('menu-open-file', async () => {
+    const revision = recentRevision()
     if (!(await confirmSaveIfDirty('opening another document'))) return
     const startDir = app.filePath ?? getLastOpenDir() ?? null
     const picked = await invoke<string | null>('open_file_dialog', { startDir })
-    if (picked) await loadFile(picked)
+    if (picked) await loadFile(picked, 'standalone', undefined, revision)
   })
 
   // From OS file associations and single-instance forwarding.
@@ -861,13 +875,13 @@ window.addEventListener('DOMContentLoaded', async () => {
   })
   if (unsaved && await offerUnsavedEdits(unsaved)) return
   if (pendingPath) {
-    loadFile(pendingPath).catch(console.error)
+    loadFile(pendingPath, 'standalone').catch(console.error)
   } else {
     const lastPath = getLastFile()
     // loadFile resolves false on failure; clear the stale entry so launches don't
     // retry it, unless a newer open has replaced it.
     if (lastPath) {
-      loadFile(lastPath)
+      loadFile(lastPath, 'passive')
         .then(opened => { if (!opened && getLastFile() === lastPath) clearLastFile() })
         .catch(console.error)
     }

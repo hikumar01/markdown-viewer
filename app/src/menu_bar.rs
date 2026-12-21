@@ -17,7 +17,9 @@ use tauri::menu::{
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
 use crate::APP_NAME;
-use crate::commands::menu::{RecentAction, RecentPaths};
+use crate::commands::menu::{
+    RecentAction, RecentFolder, RecentPaths, folder_relative_path, recent_label,
+};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -59,6 +61,8 @@ pub struct ShellReport {
     pub can_back: bool,
     pub can_forward: bool,
     pub has_folder: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub folder_path: Option<String>,
     pub explorer_shown: bool,
     pub toc_visible: bool,
     pub theme: Theme,
@@ -588,6 +592,124 @@ impl Built {
 pub struct ShellState {
     report: Mutex<ShellReport>,
     items: Mutex<Vec<Built>>,
+    recent_folders: Mutex<Vec<(String, MenuItem<Wry>)>>,
+}
+
+fn can_open_recent_folder(report: &ShellReport, path: &str) -> bool {
+    !report.has_folder || report.folder_path.as_deref() != Some(path)
+}
+
+/// Called off the main thread: native menu operations dispatch there.
+pub fn rebuild_recents(
+    app: &AppHandle,
+    files: &[String],
+    folders: &[RecentFolder],
+    generation: u64,
+) -> tauri::Result<()> {
+    // menu.get() doesn't reliably find nested submenus, so walk the top level.
+    let menu = app
+        .menu()
+        .ok_or_else(|| tauri::Error::AssetNotFound("App menu".into()))?;
+    let mut found = None;
+    'search: for top in menu.items()? {
+        if let MenuItemKind::Submenu(top) = top {
+            for child in top.items()? {
+                if let MenuItemKind::Submenu(sub) = child
+                    && sub.id().as_ref() == "recent-files-sub"
+                {
+                    found = Some(sub);
+                    break 'search;
+                }
+            }
+        }
+    }
+    let sub = found.ok_or_else(|| tauri::Error::AssetNotFound("Open Recent menu".into()))?;
+    for _ in 0..sub.items()?.len() {
+        sub.remove_at(0)?;
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .and_then(|home| home.into_string().ok());
+    let heading = |label: &str, id: &str| -> tauri::Result<()> {
+        sub.append(&MenuItem::with_id(
+            app,
+            format!("rfh-{generation}-{id}"),
+            label,
+            false,
+            None::<&str>,
+        )?)
+    };
+    if !files.is_empty() {
+        heading("Recent Files", "files")?;
+        for (index, path) in files.iter().enumerate() {
+            sub.append(&MenuItem::with_id(
+                app,
+                format!("rf-{generation}-{index}"),
+                recent_label(path, home.as_deref()),
+                true,
+                None::<&str>,
+            )?)?;
+        }
+        sub.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    let mut open_folders = Vec::new();
+    let mut file_index = 0;
+    if !folders.is_empty() {
+        heading("Recent Folders", "folders")?;
+        for (index, folder) in folders.iter().enumerate() {
+            let folder_sub = Submenu::with_id(
+                app,
+                format!("rds-{generation}-{index}"),
+                recent_label(&folder.path, home.as_deref()),
+                true,
+            )?;
+            let open = MenuItem::with_id(
+                app,
+                format!("rd-{generation}-{index}"),
+                "Open Folder",
+                true,
+                None::<&str>,
+            )?;
+            folder_sub.append(&open)?;
+            open_folders.push((folder.path.clone(), open));
+            if !folder.files.is_empty() {
+                folder_sub.append(&PredefinedMenuItem::separator(app)?)?;
+                for path in &folder.files {
+                    let label = folder_relative_path(&folder.path, path)
+                        .ok_or_else(|| tauri::Error::AssetNotFound("Recent file path".into()))?;
+                    folder_sub.append(&MenuItem::with_id(
+                        app,
+                        format!("rff-{generation}-{file_index}"),
+                        label,
+                        true,
+                        None::<&str>,
+                    )?)?;
+                    file_index += 1;
+                }
+            }
+            sub.append(&folder_sub)?;
+        }
+        sub.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    let has_items = !files.is_empty() || !folders.is_empty();
+    if !has_items {
+        heading("No Recent Items", "empty")?;
+        sub.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    sub.append(&MenuItem::with_id(
+        app,
+        format!("rfc-{generation}"),
+        CLEAR_RECENT_ITEMS.label,
+        has_items,
+        None::<&str>,
+    )?)?;
+    let old = std::mem::replace(
+        &mut *lock(&app.state::<ShellState>().recent_folders),
+        open_folders,
+    );
+    // Dropping native menu handles can dispatch to the main thread too.
+    drop(old);
+    Ok(())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -717,6 +839,11 @@ pub fn apply(app: &AppHandle) {
             eprintln!("Could not update menu item {}: {err}", built.spec.id);
         }
     }
+    for (path, item) in lock(&state.recent_folders).iter() {
+        if let Err(err) = item.set_enabled(can_open_recent_folder(&facts.report, path)) {
+            eprintln!("Could not update recent folder menu: {err}");
+        }
+    }
 }
 
 /// Brings the window back (macOS hides it on close) and updates the menu.
@@ -765,6 +892,10 @@ pub fn handle_click(app: &AppHandle, id: &str) {
                 show_window(app);
                 let _ = app.emit("open-recent-folder", path);
             }
+            Some(RecentAction::OpenFolderFile(file)) => {
+                show_window(app);
+                let _ = app.emit("open-recent-folder-file", file);
+            }
             None => {}
         },
     }
@@ -777,6 +908,19 @@ pub fn handle_click(app: &AppHandle, id: &str) {
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, HashSet};
+
+    #[test]
+    fn recent_folder_open_is_disabled_only_for_the_active_folder() {
+        let mut report = ShellReport::default();
+        assert!(can_open_recent_folder(&report, "/a"));
+        report.has_folder = true;
+        report.folder_path = Some("/a".into());
+        assert!(!can_open_recent_folder(&report, "/a"));
+        assert!(can_open_recent_folder(&report, "/b"));
+        report.has_folder = false;
+        report.folder_path = None;
+        assert!(can_open_recent_folder(&report, "/a"));
+    }
 
     const FIXTURE: &str = include_str!("../../ui/__tests__/fixtures/shell-report.json");
 
@@ -915,6 +1059,7 @@ mod tests {
             can_back: true,
             can_forward: true,
             has_folder: true,
+            folder_path: Some("/docs".into()),
             explorer_shown: true,
             toc_visible: true,
             theme: Theme::Dark,
